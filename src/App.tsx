@@ -7,8 +7,8 @@ import {
 import { folders } from './folders'
 import { CopyButton } from './CopyButton'
 import { Sidebar } from './Sidebar'
-import { Address, EditTag, Modal, Settings } from './Controls'
-import { defaults, deliveryTag, sender, type Filter, bodyText, cached, codeFor, linksFor, copy, download, type Account, type Notify } from './mail'
+import { Address, EditTag, Modal } from './Controls'
+import { defaults, deliveryTag, sender, type Filter, bodyText, cached, codeFor, linksFor, copy, download, type Notify } from './mail'
 import { Filters } from './Filters'
 import { QuickAccess } from './QuickAccess'
 import { EmptyInbox } from './EmptyInbox'
@@ -32,17 +32,29 @@ const colors = ['blue', 'violet', 'green', 'orange', 'rose', 'cyan']
 const toggle = (ids: string[], id: string) => ids.includes(id) ? ids.filter(value => value !== id) : [...ids, id]
 
 export default function App() {
-  const [account, setAccount] = useState<Account>(() => ({
-    namespace: localStorage.tm_namespace ?? (localStorage.tm_apikey || localStorage.tm_saved_emails_15ey7 ? '15ey7' : ''),
-    apiKey: localStorage.tm_apikey || '',
-  }))
+  const [namespace, setNamespace] = useState('')
+  const [problem, setProblem] = useState('')
+  useEffect(() => {
+    const controller = new AbortController()
+    fetch('/api/status', {cache: 'no-store', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)])})
+      .then(async response => {
+        if (!response.ok) throw Error()
+        const data = await response.json()
+        if (controller.signal.aborted) return
+        if (data.apiKeyConfigured && data.namespace) setNamespace(data.namespace)
+        else setProblem('Set TESTMAIL_API_KEY and TESTMAIL_NAMESPACE in Cloudflare.')
+      }).catch(() => {
+        if (!controller.signal.aborted) setProblem('Could not connect to the inbox.')
+      })
+    return () => controller.abort()
+  }, [])
   const [dark, setDark] = useState(localStorage.tm_theme === 'dark')
   const [sound, setSound] = useState(() => cached('tm_sound', true))
   const [seconds, setSeconds] = useState(() => cached('tm_seconds', 10))
   const [settings, setSettings] = useState(false)
   const [toast, setToast] = useState<{ message: string, error: boolean }>()
   const [manual, setManual] = useState<{label:string, value:string}>()
-  const [session, setSession] = useState(0)
+
 
   useEffect(() => {
     if (!toast) return
@@ -54,20 +66,6 @@ export default function App() {
     if (value !== undefined) setManual({ label: message, value })
     else setToast({ message, error })
   }
-  function configure(next: Account, interval: number) {
-    try {
-      localStorage.setItem('tm_namespace', next.namespace)
-      localStorage.setItem('tm_apikey', next.apiKey)
-      localStorage.setItem('tm_seconds', String(interval))
-      notify(next.apiKey ? 'Settings saved' : 'API key removed')
-    } catch {
-      notify('Storage full. Settings may only last for this session.', true)
-    }
-    setSettings(false)
-    setSeconds(interval)
-    if (account.namespace !== next.namespace || account.apiKey !== next.apiKey) setSession(n => n + 1)
-    setAccount(next)
-  }
   function toggleTheme() {
     setDark(!dark)
     localStorage.tm_theme = dark ? 'light' : 'dark'
@@ -78,9 +76,24 @@ export default function App() {
     notify(sound ? 'Notifications muted' : 'Sound notifications on')
   }
   return <div className={dark ? 'app dark' : 'app'}>
-    <Workspace key={session} account={account} seconds={seconds} sound={sound} notify={notify}
-      connect={() => setSettings(true)} dark={dark} toggleTheme={toggleTheme} toggleSound={toggleSound} />
-    {settings && <Settings account={account} seconds={seconds} save={configure} close={() => setSettings(false)} />}
+    {!namespace ? <main className="emptyInbox" style={{minHeight:'100dvh'}}>
+      <div className="waiting"><img src="/mailbox.webp" alt="" /><h1>InboxFlow</h1>
+        <p>{problem || 'Connecting to Testmail…'}</p>
+        {problem && <button className="textAction" onClick={() => location.reload()}>Retry</button>}
+      </div></main> : <Workspace namespace={namespace} seconds={seconds} sound={sound} notify={notify}
+      connect={() => setSettings(true)} dark={dark} toggleTheme={toggleTheme} toggleSound={toggleSound} />}
+    {settings && <Modal title="Inbox settings" close={() => setSettings(false)}>
+      <p>Cloudflare connects to Testmail using namespace <b>{namespace}</b>. Manage credentials in your Worker secrets.</p>
+      <form onSubmit={event => {event.preventDefault(); setSettings(false)}}>
+        <label>Auto-refresh<select value={seconds} onChange={event => {
+          setSeconds(Number(event.target.value))
+          localStorage.tm_seconds = event.target.value
+        }}>
+          {[5,10,30,60,0].map(n => <option key={n} value={n}>{n ? 'Every '+n+' seconds' : 'Manual only'}</option>)}
+        </select></label>
+        <footer className="row"><button className="primary end">Done</button></footer>
+      </form>
+    </Modal>}
     {manual && <Modal title={`Copy ${manual.label.toLowerCase()}`} close={() => setManual(undefined)}>
       <p>Your browser blocked clipboard access. Press Ctrl+C or ⌘C to copy the selected text, or touch and hold to copy.</p>
       <textarea autoFocus aria-label="Copy manually" readOnly value={manual.value} onFocus={event => event.target.select()}
@@ -92,14 +105,13 @@ export default function App() {
 }
 
 type WorkspaceProps = {
-  account: Account, seconds: number, sound: boolean, notify: Notify, connect: () => void,
+  namespace: string, seconds: number, sound: boolean, notify: Notify, connect: () => void,
   dark: boolean, toggleTheme: () => void, toggleSound: () => void
 }
 
-function Workspace({ account, seconds, sound, notify, connect, dark, toggleTheme, toggleSound }: WorkspaceProps) {
-  const box = useMailbox(account, seconds, sound, notify)
+function Workspace({ namespace, seconds, sound, notify, connect, dark, toggleTheme, toggleSound }: WorkspaceProps) {
+  const box = useMailbox(namespace, seconds, sound, notify)
   const { emails, demo, read, setRead, stars, setStars, arrivals, setArrivals } = box
-  const namespace = demo ? 'demo' : account.namespace
   const domain = demo ? 'inbox.example' : 'inbox.testmail.app'
   const [addressTag, setAddressTag] = useState(() => localStorage.getItem('tm_tag_' + namespace) || 'test')
   const [modal, setModal] = useState<'address' | 'clear' | 'quick' | 'filters' | 'keys' | 'more' | null>(null)
@@ -365,7 +377,7 @@ function Workspace({ account, seconds, sound, notify, connect, dark, toggleTheme
     {emptyInbox ? <EmptyInbox namespace={namespace} domain={domain} tag={addressTag} demo={demo}
       hasArchive={!!counts[6]} openArchive={() => selectFolder(6)} seconds={seconds}
       loading={box.loading} synced={box.synced} error={box.error} sync={box.sync}
-      notify={notify} connect={connect} edit={() => setModal('address')} simulate={() => box.simulate(addressTag)} /> :
+      notify={notify} connect={connect} edit={() => setModal('address')} simulate={box.sync} /> :
     <MessageList key={JSON.stringify([folder,filters])} folder={folder} readFilter={filters.read} unseen={unseen}
       readChange={read => changeFilters({...filters,read})}
       oldest={filters.oldest} reverse={() => changeFilters({...filters,oldest:!filters.oldest})}
@@ -381,8 +393,8 @@ function Workspace({ account, seconds, sound, notify, connect, dark, toggleTheme
         resetSelection()
         notify('Messages marked as read')
       }}
-      loading={box.loading} error={box.error} synced={box.synced} refresh={account.apiKey || demo ? box.sync : connect}
-      connect={connect} empty={!emails.length} simulate={() => box.simulate(addressTag)}
+      loading={box.loading} error={box.error} synced={box.synced} refresh={box.sync}
+      connect={connect} empty={!emails.length} simulate={box.sync}
       arrivals={!nowReading && notice} />}
     {visible && <Reader key={current.id} arrivals={nowReading && notice} item={item} demo={demo} color={color(current.tag)} now={now}
       index={index} total={ordered.length} move={move} notify={notify} connect={connect}

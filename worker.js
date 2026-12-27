@@ -1,15 +1,49 @@
+const headers = {
+  'Cache-Control': 'private, no-store',
+  'X-Content-Type-Options': 'nosniff',
+  'X-Robots-Tag': 'noindex, nofollow, noarchive',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+}
+const json = (body, status = 200) => Response.json(body, { status, headers })
 export default {
   async fetch(request, env) {
-    const url = new URL(request.url);
-
-    if (url.pathname === "/api/status") {
-      return Response.json({
-        backend: "active",
-        apiKeyConfigured: Boolean(env.TESTMAIL_API_KEY),
-        namespaceConfigured: Boolean(env.TESTMAIL_NAMESPACE)
-      });
+    const url = new URL(request.url)
+    if (url.protocol !== 'https:') return new Response(null, {status: 403})
+    if (url.hostname !== 'dm40.qzz.io') return new Response(null, {status: 403})
+    if (request.method !== 'GET' && request.method !== 'HEAD') return json({}, 405)
+    const namespace = env.TESTMAIL_NAMESPACE?.trim()
+    const key = env.TESTMAIL_API_KEY?.trim()
+    if (url.pathname === '/api/status') {
+      return json({backend: 'active', namespace, namespaceConfigured: !!namespace, apiKeyConfigured: !!key})
     }
-
-    return env.ASSETS.fetch(request);
+    if (url.pathname === '/api/mail') {
+      if (!namespace || !key) return json({message: 'Check the Testmail secrets in Cloudflare.'}, 503)
+      try {
+        const upstream = new URL('https://api.testmail.app/api/json')
+        upstream.searchParams.set('namespace', namespace)
+        const response = await fetch(upstream, {
+          headers: {Authorization: 'Bearer ' + key},
+          redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(20000)
+        })
+        if (response.ok) {
+          const data = await response.json()
+          if (data.result === 'success' && Array.isArray(data.emails)) {
+            return json({result: 'success', emails: data.emails})
+          }
+        }
+      } catch {
+        return json({message: 'Testmail is unreachable. Try refreshing.'}, 502)
+      }
+      return json({message: 'Testmail could not load mail. Check your API key, namespace and quota.'}, 502)
+    }
+    if (url.pathname.startsWith('/api/')) return json({}, 404)
+    const assets = new Request(request)
+    assets.headers.delete('Authorization')
+    assets.headers.delete('Cookie')
+    const file = await env.ASSETS.fetch(assets)
+    const result = new Response(file.body, file)
+    for (const [name, value] of Object.entries(headers)) result.headers.set(name, value)
+    return result
   }
-};
+}
