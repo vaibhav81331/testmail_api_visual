@@ -1,11 +1,12 @@
 {
   "name": "testmail",
-  "main": "worker.js",
+  "main": "./worker.js",
   "compatibility_date": "2025-12-01",
   "keep_vars": true,
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
+    "run_worker_first": ["/api/*"],
     "not_found_handling": "single-page-application"
   }
 }
