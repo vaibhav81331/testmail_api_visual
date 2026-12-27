@@ -41,3 +41,15 @@ export default {
         return json({message: 'Testmail is unreachable. Try refreshing.'}, 502)
       }
       return json({message: 'Testmail could not load mail. Check your API key, namespace and quota.'}, 502)
+          }
+    if (url.pathname.startsWith('/api/')) return json({}, 404)
+    const assets = new Request(request)
+    assets.headers.delete('Authorization')
+    assets.headers.delete('Cookie')
+    const file = await env.ASSETS.fetch(assets)
+    const result = new Response(file.body, file)
+    for (const [name, value] of Object.entries(headers))
+      result.headers.set(name, value)
+    return result
+  }
+}
