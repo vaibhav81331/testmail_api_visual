@@ -1,1104 +1,416 @@
-import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
-import { 
-  Mail, 
-  Search, 
-  RefreshCw, 
-  Trash2, 
-  Download, 
-  Copy, 
-  Check, 
-  Volume2, 
-  VolumeX, 
-  Tag, 
-  Database, 
-  Sun,
-  Moon,
-  Clock,
-  Sparkles,
-  Inbox,
-  AlertTriangle,
-  Settings,
-  X
-} from 'lucide-react';
-import confetti from 'canvas-confetti';
-import type { Email, ApiResponse } from './types';
-import { playNewEmailSound } from './emailSound';
-
-// Pure relative time helper outside component to satisfy rules
-const formatRelativeTime = (timestamp: number, currentNow: number) => {
-  const diff = currentNow - timestamp;
-  const mins = Math.floor(diff / 60000);
-  if (mins < 1) return 'Just now';
-  if (mins < 60) return `${mins}m ago`;
-  const hrs = Math.floor(mins / 60);
-  if (hrs < 24) return `${hrs}h ago`;
-  return new Date(timestamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-};
-
-function App() {
-  // --- STATE ---
-  // User Credentials / Mode Settings
-  // User Credentials
-  const [apiKey, setApiKey] = useState(() => localStorage.getItem('tm_apikey') || '');
-  const [namespace, setNamespace] = useState(() => localStorage.getItem('tm_namespace') || '15ey7');
-  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
-    return (localStorage.getItem('tm_theme') as 'dark' | 'light') || 'dark';
-  });
-  
-  // Customization for copy format
-  const [emailFormatTag, setEmailFormatTag] = useState('test');
-  
-  // Pure state initialization for emails and selection
-  const [emails, setEmails] = useState<Email[]>(() => {
-    try {
-      const savedNamespace = localStorage.getItem('tm_namespace') || '15ey7';
-      const saved = localStorage.getItem(`tm_saved_emails_${savedNamespace}`);
-      return saved ? JSON.parse(saved) : [];
-    } catch (err) {
-      console.warn('Failed to parse cached emails:', err);
-      return [];
-    }
-  });
-  const [selectedEmailId, setSelectedEmailId] = useState<string | null>(() => {
-    try {
-      const savedNamespace = localStorage.getItem('tm_namespace') || '15ey7';
-      const saved = localStorage.getItem(`tm_saved_emails_${savedNamespace}`);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        return parsed.length > 0 ? parsed[0].id : null;
-      }
-    } catch (err) {
-      console.warn('Failed to restore selected email ID:', err);
-    }
-    return null;
-  });
-  
-  // View controls
-  const [searchQuery, setSearchQuery] = useState('');
-  const [selectedTag, setSelectedTag] = useState<string>('all');
-  const [activeViewerTab, setActiveViewerTab] = useState<'html' | 'text' | 'json'>('html');
-  
-  // Polling settings
-  const [refreshInterval, setRefreshInterval] = useState<number>(10); // in seconds, 0 = manual
-  const [soundEnabled, setSoundEnabled] = useState(true);
-  
-  // App UI States
-  const [status, setStatus] = useState<'idle' | 'loading' | 'success' | 'error'>('idle');
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [lastRefreshed, setLastRefreshed] = useState<Date | null>(null);
-  const [isCopiedAddress, setIsCopiedAddress] = useState(false);
-  const [isCopiedBodyCode, setIsCopiedBodyCode] = useState(false);
-  const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
-  
-  // Settings modal states
-  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [tempApiKey, setTempApiKey] = useState('');
-  const [tempNamespace, setTempNamespace] = useState('');
-  const [testStatus, setTestStatus] = useState<'idle' | 'testing' | 'success' | 'error'>('idle');
-  const [testError, setTestError] = useState<string | null>(null);
-  
-  // Current time state to avoid impurity in render
-  const [now, setNow] = useState(() => Date.now());
-
-  // Refs
-  const pollingTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const isInitialMount = useRef(true);
-
-  // --- EFFECT: UPDATE NOW TIME TIMER ---
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 20000); // Update every 20 seconds
-    return () => clearInterval(timer);
-  }, []);
-
-  // --- EFFECT: PERSIST API KEY & THEME ---
-  useEffect(() => {
-    localStorage.setItem('tm_apikey', apiKey);
-  }, [apiKey]);
-
-  useEffect(() => {
-    localStorage.setItem('tm_theme', theme);
-    const root = document.documentElement;
-    if (theme === 'light') {
-      root.classList.add('light-mode');
-    } else {
-      root.classList.remove('light-mode');
-    }
-  }, [theme]);
-
-  // --- TOAST SERVICE ---
-  const showToast = useCallback((message: string, type: 'success' | 'error' = 'success') => {
-    setToast({ message, type });
-    setTimeout(() => {
-      setToast(null);
-    }, 3000);
-  }, []);
-
-  // --- AUDIO & CONFETTI TRIGGERS ---
-  const handleNewEmailArrival = useCallback((newEmailsCount: number, matchingEmails: Email[]) => {
-    if (newEmailsCount <= 0) return;
-    
-    // Play chime sound
-    if (soundEnabled) {
-      playNewEmailSound();
-    }
-    
-    // Show Toast
-    showToast(`Received ${newEmailsCount} new email${newEmailsCount > 1 ? 's' : ''}!`, 'success');
-    
-    // Check if any new email contains verification codes/OTP to show confetti
-    const hasOtp = matchingEmails.some(email => {
-      const content = `${email.subject} ${email.text || ''} ${email.html || ''}`.toLowerCase();
-      return content.includes('otp') || 
-             content.includes('verification code') || 
-             content.includes('magic link') || 
-             /\b\d{4,8}\b/.test(content);
-    });
-
-    if (hasOtp) {
-      confetti({
-        particleCount: 80,
-        spread: 60,
-        origin: { y: 0.8 },
-        colors: ['#6366f1', '#a855f7', '#10b981']
-      });
-    }
-  }, [soundEnabled, showToast]);
-
-  // --- API FETCH FUNCTION ---
-  const fetchEmails = useCallback(async () => {
-    if (!apiKey) {
-      setErrorMessage('API Key is required to fetch emails. Click the settings gear in the top right to configure it.');
-      setStatus('error');
-      return;
-    }
-    if (!namespace) {
-      setErrorMessage('Namespace is required. Click the settings gear in the top right to configure it.');
-      setStatus('error');
-      return;
-    }
-
-    setStatus('loading');
-    setErrorMessage(null);
-
-    try {
-      const url = `https://api.testmail.app/api/json?apikey=${apiKey}&namespace=${namespace}&pretty=true`;
-      const response = await fetch(url);
-      
-      if (!response.ok) {
-        throw new Error(`HTTP Error: ${response.status} ${response.statusText}`);
-      }
-
-      const data: ApiResponse = await response.json();
-
-      if (data.result === 'fail') {
-        throw new Error(data.message || 'API request failed');
-      }
-
-      const fetchedEmails = data.emails || [];
-      // Sort: newest first
-      fetchedEmails.sort((a, b) => b.timestamp - a.timestamp);
-
-      setEmails(prev => {
-        // Merge: combine previous local emails and newly fetched emails
-        const emailMap = new Map<string, Email>();
-        prev.forEach(e => emailMap.set(e.id, e));
-        fetchedEmails.forEach(e => emailMap.set(e.id, e));
-        
-        const merged = Array.from(emailMap.values());
-        // Sort: newest first
-        merged.sort((a, b) => b.timestamp - a.timestamp);
-        
-        const trimmed = merged.slice(0, 1000);
-        try {
-          localStorage.setItem(`tm_saved_emails_${namespace}`, JSON.stringify(trimmed));
-        } catch (err) {
-          console.warn('Failed to write emails to localStorage:', err);
-        }
-        
-        // Detect new emails
-        const prevIds = new Set(prev.map(e => e.id));
-        const newEmails = fetchedEmails.filter(e => !prevIds.has(e.id));
-        
-        if (newEmails.length > 0 && !isInitialMount.current) {
-          handleNewEmailArrival(newEmails.length, newEmails);
-        }
-        
-        // Auto select first email if nothing selected or if selection is missing
-        if (trimmed.length > 0 && (!selectedEmailId || !trimmed.some(e => e.id === selectedEmailId))) {
-          setSelectedEmailId(trimmed[0].id);
-        }
-        
-        return trimmed;
-      });
-
-      setLastRefreshed(new Date());
-      setStatus('success');
-    } catch (err: unknown) {
-      console.error(err);
-      const errMsg = err instanceof Error ? err.message : String(err);
-      setErrorMessage(errMsg || 'Failed to fetch emails. Check CORS restrictions or API credentials.');
-      setStatus('error');
-      showToast('Fetch failed. See error panel.', 'error');
-    } finally {
-      isInitialMount.current = false;
-    }
-  }, [apiKey, namespace, selectedEmailId, handleNewEmailArrival, showToast]);
-
-  // --- TRIGGER LOAD ON MOUNT OR CREDENTIAL UPDATE ---
-  useEffect(() => {
-    if (apiKey && namespace) {
-      const timer = setTimeout(() => {
-        fetchEmails();
-      }, 0);
-      return () => clearTimeout(timer);
-    }
-  }, [apiKey, namespace, fetchEmails]);
-
-
-  // --- AUTO REFRESH POLLING EFFECT ---
-  useEffect(() => {
-    if (pollingTimerRef.current) {
-      clearInterval(pollingTimerRef.current);
-      pollingTimerRef.current = null;
-    }
-
-    if (refreshInterval > 0 && apiKey && namespace) {
-      pollingTimerRef.current = setInterval(() => {
-        // Real Polling
-        const url = `https://api.testmail.app/api/json?apikey=${apiKey}&namespace=${namespace}`;
-        fetch(url)
-          .then(res => res.json())
-          .then((data: ApiResponse) => {
-            if (data.result === 'success') {
-              const fetched = data.emails || [];
-              fetched.sort((a, b) => b.timestamp - a.timestamp);
-              setEmails(prev => {
-                const emailMap = new Map<string, Email>();
-                prev.forEach(e => emailMap.set(e.id, e));
-                fetched.forEach(e => emailMap.set(e.id, e));
-                
-                const merged = Array.from(emailMap.values());
-                merged.sort((a, b) => b.timestamp - a.timestamp);
-                const trimmed = merged.slice(0, 1000);
-                
-                try {
-                  localStorage.setItem(`tm_saved_emails_${namespace}`, JSON.stringify(trimmed));
-                } catch (err) {
-                  console.warn('LocalStorage write failed:', err);
-                }
-                
-                const prevIds = new Set(prev.map(e => e.id));
-                const newEmails = fetched.filter(e => !prevIds.has(e.id));
-                if (newEmails.length > 0) {
-                  handleNewEmailArrival(newEmails.length, newEmails);
-                }
-                return trimmed;
-              });
-              setLastRefreshed(new Date());
-            }
-          })
-          .catch(err => console.warn('Background poll failed:', err));
-      }, refreshInterval * 1000);
-    }
-
-    return () => {
-      if (pollingTimerRef.current) {
-        clearInterval(pollingTimerRef.current);
-      }
-    };
-  }, [refreshInterval, apiKey, namespace, handleNewEmailArrival]);
-
-  // --- ACTION HANDLERS ---
-  const handleCopyEmailAddress = () => {
-    const address = `${namespace}.${emailFormatTag}@inbox.testmail.app`;
-    navigator.clipboard.writeText(address);
-    setIsCopiedAddress(true);
-    showToast('Email address copied!');
-    
-    // Nice confetti pop on copy
-    confetti({
-      particleCount: 40,
-      angle: 60,
-      spread: 55,
-      origin: { x: 0.4, y: 0.1 }
-    });
-    
-    setTimeout(() => {
-      setIsCopiedAddress(false);
-    }, 2000);
-  };
-
-  const handleOpenSettings = () => {
-    setTempApiKey(apiKey);
-    setTempNamespace(namespace);
-    setTestStatus('idle');
-    setTestError(null);
-    setIsSettingsOpen(true);
-  };
-
-  const testConnection = async () => {
-    if (!tempNamespace) {
-      setTestStatus('error');
-      setTestError('Namespace is required.');
-      return;
-    }
-    if (!tempApiKey) {
-      setTestStatus('error');
-      setTestError('API Key is required.');
-      return;
-    }
-
-    setTestStatus('testing');
-    setTestError(null);
-
-    try {
-      const url = `https://api.testmail.app/api/json?apikey=${tempApiKey}&namespace=${tempNamespace}&limit=1`;
-      const response = await fetch(url);
-      
-      if (!response.ok) {
-        throw new Error(`HTTP Error: ${response.status} ${response.statusText}`);
-      }
-
-      const data: ApiResponse = await response.json();
-      
-      if (data.result === 'fail') {
-        throw new Error(data.message || 'Verification failed');
-      }
-
-      setTestStatus('success');
-    } catch (err: unknown) {
-      console.error(err);
-      const errMsg = err instanceof Error ? err.message : String(err);
-      setTestStatus('error');
-      setTestError(errMsg || 'Failed to authenticate. Verify credentials.');
-    }
-  };
-
-  const handleSaveSettings = () => {
-    setApiKey(tempApiKey);
-    setNamespace(tempNamespace);
-    localStorage.setItem('tm_apikey', tempApiKey);
-    localStorage.setItem('tm_namespace', tempNamespace);
-    setIsSettingsOpen(false);
-    showToast('Settings saved successfully!');
-    
-    // Load existing emails for the new namespace if any
-    try {
-      const saved = localStorage.getItem(`tm_saved_emails_${tempNamespace}`);
-      const loadedEmails = saved ? JSON.parse(saved) : [];
-      setEmails(loadedEmails);
-      setSelectedEmailId(loadedEmails.length > 0 ? loadedEmails[0].id : null);
-    } catch (err) {
-      console.warn('Failed to load settings namespace cached emails:', err);
-      setEmails([]);
-      setSelectedEmailId(null);
-    }
-    
-    if (tempApiKey && tempNamespace) {
-      setTimeout(() => {
-        fetchEmails();
-      }, 0);
-    }
-  };
-
-  const handleClearMailbox = () => {
-    if (window.confirm('Are you sure you want to clear all locally saved emails for this namespace? (This will not delete emails from the active testmail.app server)')) {
-      setEmails([]);
-      setSelectedEmailId(null);
-      localStorage.removeItem(`tm_saved_emails_${namespace}`);
-      showToast('Inbox cleared successfully.');
-    }
-  };
-
-  const handleExportEmails = () => {
-    if (emails.length === 0) {
-      showToast('No emails to export', 'error');
-      return;
-    }
-    const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(emails, null, 2));
-    const downloadAnchor = document.createElement('a');
-    downloadAnchor.setAttribute('href', dataStr);
-    downloadAnchor.setAttribute('download', `testmail-export-${namespace}-${Date.now()}.json`);
-    document.body.appendChild(downloadAnchor);
-    downloadAnchor.click();
-    downloadAnchor.remove();
-    showToast('JSON export downloaded!');
-  };
-
-  // --- FILTERED EMAILS COMPLETED ---
-  const filteredEmails = useMemo(() => {
-    return emails.filter(email => {
-      // 1. Tag Filter
-      const tagMatch = selectedTag === 'all' || email.tag === selectedTag;
-      
-      // 2. Search Query Filter
-      const search = searchQuery.toLowerCase().trim();
-      if (!search) return tagMatch;
-
-      const subjectMatch = email.subject.toLowerCase().includes(search);
-      const senderMatch = email.from.toLowerCase().includes(search);
-      const textMatch = email.text?.toLowerCase().includes(search) || false;
-      const htmlMatch = email.html?.toLowerCase().includes(search) || false;
-      const tagTextMatch = email.tag.toLowerCase().includes(search);
-
-      return tagMatch && (subjectMatch || senderMatch || textMatch || htmlMatch || tagTextMatch);
-    });
-  }, [emails, selectedTag, searchQuery]);
-
-  // Selected Email Details
-  const selectedEmail = useMemo(() => {
-    return emails.find(e => e.id === selectedEmailId) || null;
-  }, [emails, selectedEmailId]);
-
-  // Extract tags and count frequencies
-  const tagsList = useMemo(() => {
-    const tagsMap: Record<string, number> = {};
-    emails.forEach(email => {
-      tagsMap[email.tag] = (tagsMap[email.tag] || 0) + 1;
-    });
-    return Object.entries(tagsMap).map(([name, count]) => ({ name, count }));
-  }, [emails]);
-
-  // Extract potential Verification Code / OTP from email body for instant copy
-  const extractedVerificationCode = useMemo(() => {
-    if (!selectedEmail) return null;
-    const bodyText = `${selectedEmail.subject} ${selectedEmail.text || ''}`;
-    
-    const codeRegexes = [
-      /(?:code|otp|verification|confirm|passcode|pin)\D*(\b\d{4,8}\b)/i,
-      /\b(\d{6})\b/ // standard 6 digit code
-    ];
-
-    for (const regex of codeRegexes) {
-      const match = bodyText.match(regex);
-      if (match && match[1]) {
-        const codeVal = match[1];
-        if (codeVal !== '2025' && codeVal !== '2026' && codeVal !== '2027') {
-          return codeVal;
-        }
-      }
-    }
-    return null;
-  }, [selectedEmail]);
-
-  const handleCopyBodyCode = (code: string) => {
-    navigator.clipboard.writeText(code);
-    setIsCopiedBodyCode(true);
-    showToast(`Code ${code} copied!`);
-    
-    // Celebrate code extraction!
-    confetti({
-      particleCount: 50,
-      spread: 40,
-      origin: { y: 0.7 }
-    });
-
-    setTimeout(() => {
-      setIsCopiedBodyCode(false);
-    }, 2000);
-  };
-
-  // Safe HTML Iframe Source Doc Generation
-  const iframeSrcDoc = useMemo(() => {
-    if (!selectedEmail || !selectedEmail.html) return '';
-    
-    const injectStyles = `
-      <style>
-        body {
-          font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-          margin: 16px;
-          color: #333333;
-          background-color: #ffffff;
-        }
-        img { max-width: 100%; height: auto; }
-        a { color: #6366f1; }
-      </style>
-      <base target="_blank">
-    `;
-    
-    return selectedEmail.html.includes('<head>') 
-      ? selectedEmail.html.replace('<head>', `<head>${injectStyles}`) 
-      : `${injectStyles}${selectedEmail.html}`;
-  }, [selectedEmail]);
-
-  return (
-    <div className="app-container">
-      {/* --- TOP BAR HEADER --- */}
-      <header className="header-bar">
-        <div className="logo-section">
-          <Mail className="logo-icon" size={24} />
-          <span className="logo-text">InboxFlow</span>
-        </div>
-
-        {/* Copy Address Widget */}
-        <div 
-          className={`copy-widget ${isCopiedAddress ? 'copied' : ''}`}
-          onClick={handleCopyEmailAddress}
-          style={{ cursor: 'pointer', userSelect: 'none' }}
-          title="Click anywhere to copy email address"
-        >
-          <span className="copy-widget-label">Test Email:</span>
-          <span className="copy-widget-address" style={{ 
-            color: isCopiedAddress ? 'var(--color-success)' : 'var(--color-primary)',
-            transition: 'color 0.2s ease'
-          }}>
-            {namespace}.{emailFormatTag}@inbox.testmail.app
-          </span>
-          {isCopiedAddress ? (
-            <Check size={14} style={{ color: 'var(--color-success)', flexShrink: 0 }} />
-          ) : (
-            <Copy size={14} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
-          )}
-        </div>
-
-        {/* Header Actions */}
-        <div className="header-actions">
-          <div className="status-badge">
-            <span className={`status-dot ${apiKey && namespace ? 'active' : 'idle'}`}></span>
-            <span>{apiKey && namespace ? 'Connected' : 'Credentials Required'}</span>
-          </div>
-
-          <button 
-            className="icon-btn" 
-            onClick={() => setTheme(prev => prev === 'dark' ? 'light' : 'dark')}
-            title="Toggle theme"
-          >
-            {theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
-          </button>
-
-          <button 
-            className="icon-btn" 
-            onClick={handleOpenSettings}
-            title="Open Settings"
-          >
-            <Settings size={16} />
-          </button>
-        </div>
-      </header>
-
-      {/* --- WORKSPACE LAYOUT --- */}
-      <div className="workspace-grid">
-        
-        {/* --- PANEL 1: SIDEBAR (Controls) --- */}
-        <aside className="sidebar-pane">
-          {/* Inbox settings */}
-          <div className="sidebar-section">
-            <div className="sidebar-title">Inbox Configuration</div>
-
-            <div className="form-group">
-              <label className="form-label">Active Tag format</label>
-              <input 
-                type="text" 
-                className="form-input" 
-                value={emailFormatTag} 
-                onChange={(e) => setEmailFormatTag(e.target.value.replace(/[^a-zA-Z0-9_-]/g, ''))} 
-                placeholder="e.g. test"
-              />
-            </div>
-          </div>
-
-          {/* Preferences */}
-          <div className="sidebar-section">
-            <div className="sidebar-title">Preferences</div>
-            
-            <div className="toggle-row">
-              <span className="switch-label-wrap" onClick={() => setSoundEnabled(!soundEnabled)}>
-                {soundEnabled ? <Volume2 size={16} /> : <VolumeX size={16} />}
-                <span className="form-label">Sound Notification</span>
-              </span>
-              <label className="toggle-switch">
-                <input 
-                  type="checkbox" 
-                  checked={soundEnabled} 
-                  onChange={(e) => setSoundEnabled(e.target.checked)} 
-                />
-                <span className="slider"></span>
-              </label>
-            </div>
-
-            <div className="form-group">
-              <label className="form-label">Auto Refresh</label>
-              <select 
-                className="form-input" 
-                value={refreshInterval} 
-                onChange={(e) => setRefreshInterval(Number(e.target.value))}
-                style={{ fontFamily: 'var(--font-sans)' }}
-              >
-                <option value={5}>Every 5 seconds</option>
-                <option value={10}>Every 10 seconds</option>
-                <option value={30}>Every 30 seconds</option>
-                <option value={60}>Every 1 minute</option>
-                <option value={0}>Manual Only</option>
-              </select>
-            </div>
-          </div>
-
-          {/* Filter Tags */}
-          <div className="sidebar-section" style={{ flexGrow: 1 }}>
-            <div className="sidebar-title">Tags</div>
-            <div className="tags-list scrollable">
-              <button 
-                className={`tag-btn ${selectedTag === 'all' ? 'active' : ''}`}
-                onClick={() => setSelectedTag('all')}
-              >
-                <span>All Inbox</span>
-                <span className="tag-badge">{emails.length}</span>
-              </button>
-
-              {tagsList.map(tag => (
-                <button 
-                  key={tag.name}
-                  className={`tag-btn ${selectedTag === tag.name ? 'active' : ''}`}
-                  onClick={() => setSelectedTag(tag.name)}
-                >
-                  <span style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <Tag size={12} />
-                    {tag.name}
-                  </span>
-                  <span className="tag-badge">{tag.count}</span>
-                </button>
-              ))}
-              
-              {tagsList.length === 0 && (
-                <div style={{ padding: '8px 12px', fontSize: '12px', color: 'var(--text-muted)', fontStyle: 'italic' }}>
-                  No tags detected yet.
-                </div>
-              )}
-            </div>
-          </div>
-          
-          <div style={{ fontSize: '11px', color: 'var(--text-muted)', textAlign: 'center' }}>
-            © testmail.app Web Client Dashboard
-          </div>
-        </aside>
-
-        {/* --- PANEL 2: EMAIL LIST --- */}
-        <section className="list-pane">
-          <div className="list-header">
-            {/* Search */}
-            <div className="search-bar">
-              <Search size={16} className="empty-state-icon" />
-              <input 
-                type="text" 
-                className="search-input" 
-                placeholder="Search by sender, subject, body..." 
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-              />
-            </div>
-
-            {/* List Header controls */}
-            <div className="list-controls">
-              <div className="inbox-title-wrap">
-                <span className="inbox-title">Inbox</span>
-                <span className="tag-badge">{filteredEmails.length}</span>
-              </div>
-
-              <div className="btn-icon-group">
-                <button 
-                  className="icon-btn primary" 
-                  onClick={fetchEmails} 
-                  disabled={status === 'loading'}
-                  title="Manual Sync"
-                >
-                  <RefreshCw size={14} className={status === 'loading' ? 'animate-spin' : ''} />
-                </button>
-                <button 
-                  className="icon-btn" 
-                  onClick={handleExportEmails}
-                  title="Export Inbox to JSON"
-                >
-                  <Download size={14} />
-                </button>
-                <button 
-                  className="icon-btn" 
-                  onClick={handleClearMailbox}
-                  title="Clear Inbox view"
-                >
-                  <Trash2 size={14} />
-                </button>
-              </div>
-            </div>
-            
-            {/* Refresh timestamp info */}
-            {lastRefreshed && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '10px', color: 'var(--text-muted)' }}>
-                <Clock size={10} />
-                <span>Synced: {lastRefreshed.toLocaleTimeString()}</span>
-              </div>
-            )}
-          </div>
-
-          {/* Cards List container */}
-          <div className="emails-list-container scrollable">
-            {status === 'loading' && emails.length === 0 && (
-              Array.from({ length: 4 }).map((_, idx) => (
-                <div key={idx} className="skeleton-card">
-                  <div className="skeleton-shimmer"></div>
-                  <div className="skeleton-bar" style={{ width: '40%' }}></div>
-                  <div className="skeleton-bar" style={{ width: '80%' }}></div>
-                  <div className="skeleton-bar" style={{ width: '20%', height: '8px' }}></div>
-                </div>
-              ))
-            )}
-
-            {filteredEmails.map(email => (
-              <article 
-                key={email.id} 
-                className={`email-card ${selectedEmailId === email.id ? 'active' : ''}`}
-                onClick={() => {
-                  setSelectedEmailId(email.id);
-                  // Default to HTML tab if email has html, else text
-                  setActiveViewerTab(email.html ? 'html' : 'text');
-                }}
-              >
-                <div className="card-top">
-                  <span className="card-sender" title={email.from}>
-                    {email.from.split('<')[0].trim()}
-                  </span>
-                  <span className="card-time">{formatRelativeTime(email.timestamp, now)}</span>
-                </div>
-                
-                <h3 className="card-subject">{email.subject || '(No Subject)'}</h3>
-                
-                <div className="card-tags">
-                  <span className="inline-tag">{email.tag}</span>
-                  {email.attachments && email.attachments.length > 0 && (
-                    <span className="inline-tag" style={{ borderStyle: 'dashed' }}>
-                      📎 {email.attachments.length} attachment{email.attachments.length > 1 ? 's' : ''}
-                    </span>
-                  )}
-                </div>
-              </article>
-            ))}
-
-            {status !== 'loading' && filteredEmails.length === 0 && (
-              <div className="empty-state">
-                <Inbox size={40} className="empty-state-icon" />
-                <p style={{ fontWeight: 600, color: 'var(--text-primary)' }}>No emails found</p>
-                <p style={{ fontSize: '12px' }}>
-                  {searchQuery || selectedTag !== 'all' 
-                    ? 'Try clearing filters or search queries.' 
-                    : `Send a test mail to: ${namespace}.[tag]@inbox.testmail.app`}
-                </p>
-              </div>
-            )}
-          </div>
-        </section>
-
-        {/* --- PANEL 3: EMAIL VIEW --- */}
-        <main className="view-pane">
-          {selectedEmail ? (
-            <>
-              {/* Header details */}
-              <div className="view-header">
-                <div className="view-subject-row">
-                  <h1 className="view-subject">{selectedEmail.subject}</h1>
-                </div>
-
-                <div className="view-meta-grid">
-                  <span className="meta-label">From:</span>
-                  <div className="meta-value">
-                    {selectedEmail.from}
-                  </div>
-                  
-                  <span className="meta-label">To:</span>
-                  <div className="meta-value">{selectedEmail.to}</div>
-
-                  <span className="meta-label">Date:</span>
-                  <div className="meta-value">
-                    {new Date(selectedEmail.timestamp).toLocaleString()}
-                  </div>
-
-                  <span className="meta-label">Tag:</span>
-                  <div className="meta-value">
-                    <span className="inline-tag" style={{ color: 'var(--color-primary)', borderColor: 'var(--color-primary-glow)' }}>
-                      {selectedEmail.tag}
-                    </span>
-                  </div>
-                </div>
-
-                {/* Developer Integration: Extracted verification code popover */}
-                {extractedVerificationCode && (
-                  <div style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: '16px',
-                    padding: '12px 16px',
-                    backgroundColor: 'var(--color-success-glow)',
-                    border: '1px solid var(--color-success)',
-                    borderRadius: 'var(--radius-md)',
-                    marginTop: '4px',
-                    color: 'var(--text-primary)',
-                    animation: 'slideIn 0.3s ease-out'
-                  }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                      <Sparkles style={{ color: 'var(--color-success)' }} size={20} />
-                      <div>
-                        <div style={{ fontSize: '11px', fontWeight: 800, textTransform: 'uppercase', color: 'var(--color-success)' }}>
-                          Verification Code Found!
-                        </div>
-                        <div style={{ fontSize: '18px', fontWeight: 800, fontFamily: 'var(--font-mono)', letterSpacing: '1px' }}>
-                          {extractedVerificationCode}
-                        </div>
-                      </div>
-                    </div>
-                    
-                    <button 
-                      className={`copy-btn ${isCopiedBodyCode ? 'copied' : ''}`}
-                      onClick={() => handleCopyBodyCode(extractedVerificationCode)}
-                      style={{ marginLeft: 'auto', background: 'var(--bg-card)' }}
-                    >
-                      {isCopiedBodyCode ? <Check size={14} /> : <Copy size={14} />}
-                      <span>{isCopiedBodyCode ? 'Copied' : 'Copy'}</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              {/* View options and render body */}
-              <div className="view-body">
-                <div className="view-tabs-bar">
-                  <div className="tabs-group">
-                    {selectedEmail.html && (
-                      <button 
-                        className={`tab-btn ${activeViewerTab === 'html' ? 'active' : ''}`}
-                        onClick={() => setActiveViewerTab('html')}
-                      >
-                        HTML Preview
-                      </button>
-                    )}
-                    <button 
-                      className={`tab-btn ${activeViewerTab === 'text' ? 'active' : ''}`}
-                      onClick={() => setActiveViewerTab('text')}
-                    >
-                      Plain Text
-                    </button>
-                    <button 
-                      className={`tab-btn ${activeViewerTab === 'json' ? 'active' : ''}`}
-                      onClick={() => setActiveViewerTab('json')}
-                    >
-                      Raw JSON
-                    </button>
-                  </div>
-                  
-                  <div className="tab-actions">
-                    <button 
-                      className="copy-btn"
-                      onClick={() => {
-                        const content = activeViewerTab === 'html' 
-                          ? selectedEmail.html 
-                          : activeViewerTab === 'text' 
-                            ? selectedEmail.text 
-                            : JSON.stringify(selectedEmail, null, 2);
-                        navigator.clipboard.writeText(content || '');
-                        showToast(`Copied ${activeViewerTab.toUpperCase()} to clipboard!`);
-                      }}
-                    >
-                      <Copy size={13} />
-                      <span>Copy View</span>
-                    </button>
-                  </div>
-                </div>
-
-                <div className="content-display">
-                  {activeViewerTab === 'html' && selectedEmail.html && (
-                    <div className="iframe-container">
-                      <iframe 
-                        className="html-viewer"
-                        srcDoc={iframeSrcDoc}
-                        title="HTML email content"
-                        sandbox="allow-popups allow-popups-to-escape-sandbox"
-                      />
-                    </div>
-                  )}
-
-                  {activeViewerTab === 'text' && (
-                    <div className="text-viewer">
-                      {selectedEmail.text || '(No text body)'}
-                    </div>
-                  )}
-
-                  {activeViewerTab === 'json' && (
-                    <div className="json-viewer">
-                      {JSON.stringify(selectedEmail, null, 2)}
-                    </div>
-                  )}
-                </div>
-
-                {/* Attachments rendering */}
-                {selectedEmail.attachments && selectedEmail.attachments.length > 0 && (
-                  <div className="attachments-panel">
-                    <div className="attachments-title">
-                      <span>Attachments ({selectedEmail.attachments.length})</span>
-                    </div>
-                    <div className="attachments-grid">
-                      {selectedEmail.attachments.map((file, idx) => (
-                        <a 
-                          key={idx}
-                          href={file.downloadUrl}
-                          download={file.filename}
-                          className="attachment-card"
-                          onClick={(e) => {
-                            if (file.downloadUrl === '#') {
-                              e.preventDefault();
-                              showToast('Attachment download is not available.', 'error');
-                            }
-                          }}
-                        >
-                          <Database size={16} />
-                          <div className="attachment-info">
-                            <span className="attachment-name" title={file.filename}>{file.filename}</span>
-                            <span className="attachment-size">{(file.size / 1024).toFixed(1)} KB</span>
-                          </div>
-                        </a>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-            </>
-          ) : (
-            <div className="empty-state" style={{ height: '100%' }}>
-              <Mail size={56} className="empty-state-icon" style={{ animation: 'bounce 3s infinite' }} />
-              <h2 style={{ fontSize: '18px', color: 'var(--text-primary)', fontWeight: 700 }}>Select an email</h2>
-              <p style={{ fontSize: '13px', maxWidth: '300px' }}>
-                Select an email from the list to view its contents, attachments, text, or headers.
-              </p>
-            </div>
-          )}
-        </main>
-      </div>
-
-      {/* --- ERROR DISPLAY FALLBACK MODAL --- */}
-      {status === 'error' && errorMessage && (
-        <div style={{
-          position: 'fixed',
-          bottom: '80px',
-          left: '24px',
-          right: '24px',
-          backgroundColor: 'var(--color-danger-glow)',
-          border: '1px solid var(--color-danger)',
-          padding: '12px 18px',
-          borderRadius: 'var(--radius-md)',
-          display: 'flex',
-          alignItems: 'center',
-          gap: '12px',
-          boxShadow: 'var(--shadow-lg)',
-          zIndex: 999
-        }}>
-          <AlertTriangle size={20} style={{ color: 'var(--color-danger)', flexShrink: 0 }} />
-          <div style={{ flexGrow: 1 }}>
-            <strong style={{ fontSize: '13px', display: 'block', color: 'var(--color-danger)' }}>Sync Error</strong>
-            <span style={{ fontSize: '12px', color: 'var(--text-primary)' }}>{errorMessage}</span>
-          </div>
-          <button 
-            className="copy-btn" 
-            style={{ backgroundColor: 'var(--bg-card)' }}
-            onClick={handleOpenSettings}
-          >
-            Fix Connection Settings
-          </button>
-        </div>
-      )}
-
-      {/* --- TOAST NOTIFICATIONS --- */}
-      {toast && (
-        <div className={`toast-msg ${toast.type}`}>
-          <div style={{
-            width: '8px',
-            height: '8px',
-            borderRadius: '50%',
-            backgroundColor: toast.type === 'success' ? 'var(--color-success)' : 'var(--color-danger)'
-          }}></div>
-          <span>{toast.message}</span>
-        </div>
-      )}
-
-      {/* --- SETTINGS MODAL --- */}
-      {isSettingsOpen && (
-        <div className="modal-overlay" onClick={() => setIsSettingsOpen(false)}>
-          <div className="modal-content" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header">
-              <h2 className="modal-title">
-                <Settings size={18} />
-                <span>API Credentials Settings</span>
-              </h2>
-              <button className="icon-btn" onClick={() => setIsSettingsOpen(false)}>
-                <X size={16} />
-              </button>
-            </div>
-            
-            <div className="modal-body">
-              <div className="form-group">
-                <label className="form-label">Namespace</label>
-                <input 
-                  type="text" 
-                  className="form-input" 
-                  value={tempNamespace} 
-                  onChange={(e) => setTempNamespace(e.target.value)} 
-                  placeholder="e.g. 15ey7"
-                />
-                <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                  The unique prefix of your testmail.app inbox.
-                </span>
-              </div>
-
-              <div className="form-group">
-                <label className="form-label">API Key</label>
-                <input 
-                  type="password" 
-                  className="form-input" 
-                  value={tempApiKey} 
-                  onChange={(e) => setTempApiKey(e.target.value)} 
-                  placeholder="e.g. Bearer b7a3c..."
-                />
-                <span style={{ fontSize: '11px', color: 'var(--text-muted)' }}>
-                  Your secure testmail.app developer API token.
-                </span>
-              </div>
-
-              <div style={{ marginTop: '8px' }}>
-                <button 
-                  className="test-connection-btn" 
-                  type="button"
-                  disabled={testStatus === 'testing'}
-                  onClick={testConnection}
-                >
-                  <RefreshCw size={12} className={testStatus === 'testing' ? 'animate-spin' : ''} />
-                  {testStatus === 'testing' ? 'Testing Connection...' : 'Test API Connection'}
-                </button>
-
-                {testStatus === 'success' && (
-                  <div className="test-feedback success">
-                    <Check size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
-                    <span>Connection successful! Credentials verified with Testmail.app.</span>
-                  </div>
-                )}
-
-                {testStatus === 'error' && (
-                  <div className="test-feedback error">
-                    <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
-                    <span>{testError || 'Verification failed. Please check credentials.'}</span>
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <div className="modal-footer">
-              <button className="btn-secondary" onClick={() => setIsSettingsOpen(false)}>
-                Cancel
-              </button>
-              <button className="btn-primary" onClick={handleSaveSettings}>
-                Save Settings
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
-  );
+import { type CSSProperties, useEffect, useEffectEvent, useMemo, useState, useSyncExternalStore } from 'react'
+import { flushSync } from 'react-dom'
+import {
+  Check, ChevronRight, CircleAlert, RefreshCw, Moon, PanelRight, Settings as Gear,
+  Sun, Volume2, VolumeX, X, Zap, Inbox, Star, KeyRound, Link2, Menu,
+} from 'lucide-react'
+import { folders } from './folders'
+import { CopyButton } from './CopyButton'
+import { Sidebar } from './Sidebar'
+import { Address, EditTag, Modal, Settings } from './Controls'
+import { defaults, deliveryTag, sender, type Filter, bodyText, cached, codeFor, linksFor, copy, download, type Account, type Notify } from './mail'
+import { Filters } from './Filters'
+import { QuickAccess } from './QuickAccess'
+import { EmptyInbox } from './EmptyInbox'
+import { MessageList } from './MessageList'
+import Reader from './Reader'
+import { useMailbox } from './useMailbox'
+
+const keys = [
+  ['J / K', 'Preview next or previous'], ['Enter', 'Open preview and mark read'],
+  ['↑ ↓', 'Open previous or next email'], ['E', 'Archive or restore email'], ['C', 'Copy code or link'], ['S', 'Toggle star'], ['N', 'Open newest arrival'],
+  ['/', 'Search this folder'], ['Ctrl / ⌘ K', 'Quick copy across all mail'],
+  ['Esc', 'Close or exit full view'], ['?', 'Keyboard shortcuts'],
+]
+const smallScreen = matchMedia('(max-width: 820px)')
+function subscribe(listener: () => void) {
+  smallScreen.addEventListener('change', listener)
+  return () => smallScreen.removeEventListener('change', listener)
 }
 
-export default App;
+const colors = ['blue', 'violet', 'green', 'orange', 'rose', 'cyan']
+const toggle = (ids: string[], id: string) => ids.includes(id) ? ids.filter(value => value !== id) : [...ids, id]
+
+export default function App() {
+  const [account, setAccount] = useState<Account>(() => ({
+    namespace: localStorage.tm_namespace ?? (localStorage.tm_apikey || localStorage.tm_saved_emails_15ey7 ? '15ey7' : ''),
+    apiKey: localStorage.tm_apikey || '',
+  }))
+  const [dark, setDark] = useState(localStorage.tm_theme === 'dark')
+  const [sound, setSound] = useState(() => cached('tm_sound', true))
+  const [seconds, setSeconds] = useState(() => cached('tm_seconds', 10))
+  const [settings, setSettings] = useState(false)
+  const [toast, setToast] = useState<{ message: string, error: boolean }>()
+  const [manual, setManual] = useState<{label:string, value:string}>()
+  const [session, setSession] = useState(0)
+
+  useEffect(() => {
+    if (!toast) return
+    const timer = setTimeout(() => setToast(undefined), 2700)
+    return () => clearTimeout(timer)
+  }, [toast])
+
+  const notify: Notify = (message, error = false, value) => {
+    if (value !== undefined) setManual({ label: message, value })
+    else setToast({ message, error })
+  }
+  function configure(next: Account, interval: number) {
+    try {
+      localStorage.setItem('tm_namespace', next.namespace)
+      localStorage.setItem('tm_apikey', next.apiKey)
+      localStorage.setItem('tm_seconds', String(interval))
+      notify(next.apiKey ? 'Settings saved' : 'API key removed')
+    } catch {
+      notify('Storage full. Settings may only last for this session.', true)
+    }
+    setSettings(false)
+    setSeconds(interval)
+    if (account.namespace !== next.namespace || account.apiKey !== next.apiKey) setSession(n => n + 1)
+    setAccount(next)
+  }
+  function toggleTheme() {
+    setDark(!dark)
+    localStorage.tm_theme = dark ? 'light' : 'dark'
+  }
+  function toggleSound() {
+    setSound(!sound)
+    localStorage.tm_sound = String(!sound)
+    notify(sound ? 'Notifications muted' : 'Sound notifications on')
+  }
+  return <div className={dark ? 'app dark' : 'app'}>
+    <Workspace key={session} account={account} seconds={seconds} sound={sound} notify={notify}
+      connect={() => setSettings(true)} dark={dark} toggleTheme={toggleTheme} toggleSound={toggleSound} />
+    {settings && <Settings account={account} seconds={seconds} save={configure} close={() => setSettings(false)} />}
+    {manual && <Modal title={`Copy ${manual.label.toLowerCase()}`} close={() => setManual(undefined)}>
+      <p>Your browser blocked clipboard access. Press Ctrl+C or ⌘C to copy the selected text, or touch and hold to copy.</p>
+      <textarea autoFocus aria-label="Copy manually" readOnly value={manual.value} onFocus={event => event.target.select()}
+        />
+      <button className="primary end" onClick={() => setManual(undefined)}>Done</button>
+    </Modal>}
+    {toast && <div role="status" className="row toast">{toast.error ? <CircleAlert /> : <Check />}{toast.message}</div>}
+  </div>
+}
+
+type WorkspaceProps = {
+  account: Account, seconds: number, sound: boolean, notify: Notify, connect: () => void,
+  dark: boolean, toggleTheme: () => void, toggleSound: () => void
+}
+
+function Workspace({ account, seconds, sound, notify, connect, dark, toggleTheme, toggleSound }: WorkspaceProps) {
+  const box = useMailbox(account, seconds, sound, notify)
+  const { emails, demo, read, setRead, stars, setStars, arrivals, setArrivals } = box
+  const namespace = demo ? 'demo' : account.namespace
+  const domain = demo ? 'inbox.example' : 'inbox.testmail.app'
+  const [addressTag, setAddressTag] = useState(() => localStorage.getItem('tm_tag_' + namespace) || 'test')
+  const [modal, setModal] = useState<'address' | 'clear' | 'quick' | 'filters' | 'keys' | 'more' | null>(null)
+  const [collapsed, setCollapsed] = useState(localStorage.tm_collapsed === 'true')
+  const [folder, setFolder] = useState(0)
+  const [requested, setFilters] = useState(defaults)
+  const [query, setQuery] = useState('')
+  const [selected, setSelected] = useState<string>()
+  const [expanded, setExpanded] = useState(false)
+  const [listOnly, setListOnly] = useState(localStorage.tm_layout === 'list')
+  const narrow = useSyncExternalStore(subscribe, () => smallScreen.matches)
+  const single = narrow || listOnly
+  const [now, setNow] = useState(() => Date.now())
+
+  const items = useMemo(() => emails.map(message => {
+    const tag = deliveryTag(message, namespace, domain)
+    const email = message.tag === tag ? message : {...message,tag}
+    const text = bodyText(email)
+    return {
+      email, code: codeFor(email, text), ...linksFor(email),
+    }
+  }), [emails, namespace, domain])
+  const archived = new Set(box.archive)
+  // Count before applying search, read status, or other filters. Archive is a separate mailbox.
+  const tags = new Map<string, number>()
+  for (const { email } of items) {
+    if (archived.has(email.id) !== (folder === 6)) continue
+    tags.set(email.tag, (tags.get(email.tag) || 0) + 1)
+  }
+  if (tags.size === 1 && tags.has('')) tags.clear()
+  const addressTags = [...new Set(items.filter(({email}) => !archived.has(email.id))
+    .map(({email}) => email.tag).filter(Boolean))]
+  // An explicit new-address watch may precede the first matching delivery.
+  // Never add an unsent address to the detected options.
+  const filters = {...requested, tags: requested.tags.filter(name => tags.has(name) || name === requested.watch)}
+  if (filters.tags.length !== requested.tags.length || (requested.watch && tags.has(requested.watch))) {
+    setFilters({...filters, watch:''})
+  }
+  const palette = new Map<string,string>()
+  for (const { email } of items.toReversed()) {
+    if (email.tag && !palette.has(email.tag)) palette.set(email.tag, colors[palette.size % colors.length])
+  }
+  const color = (name: string) => palette.get(name) || 'blue'
+  const seen = new Set(read)
+  const unread = emails.filter(email => !seen.has(email.id) && !archived.has(email.id)).length
+  useEffect(() => {
+    document.title = (unread ? '(' + unread + ') ' : '') + 'InboxFlow — Testmail inbox'
+  }, [unread])
+  const starred = new Set(stars)
+  const q = query.trim().toLowerCase()
+  const foldersFor = items.map(({email, code, links}) => {
+    const kept = !archived.has(email.id)
+    return [kept, kept && now - email.timestamp < 900000, kept && starred.has(email.id),
+      kept && !!code, kept && links.length > 0, kept && !!email.attachments?.length, !kept]
+  })
+  const counts = folders.map((_,i) => foldersFor.filter(row => row[i]).length)
+  const matches = items.filter(({email, code}, i) => {
+    if (!foldersFor[i][folder]) return false
+    const opened = email.id === selected
+    if (filters.tags.length && !filters.tags.includes(email.tag)) return false
+    if (filters.age && now - email.timestamp > filters.age * 60000 && !opened) return false
+    return !q || [email.subject, email.from, email.to, email.tag, email.text, email.html, code]
+      .some(s => s?.toLowerCase().includes(q))
+  })
+  const unseen = matches.filter(({email}) => !seen.has(email.id)).length
+  const filtered = matches.filter(({email}) =>
+    filters.read === 'any' || (filters.read === 'read' ? seen.has(email.id) : !seen.has(email.id) || email.id === selected))
+  const ordered = filters.oldest ? filtered.toReversed() : filtered
+  const position = ordered.findIndex(item => item.email.id === selected)
+  const index = Math.max(0, position)
+  const item = ordered[index]
+  const current = item?.email
+  const emptyInbox = folder === 0 && !counts[0] && !filters.watch
+  const visible = !!current && (!single || position !== -1)
+  const title = folders[folder].name
+  const activeFilter = !!(filters.tags.length || filters.age || filters.read === 'read')
+  const newIds = arrivals.filter(id => !seen.has(id))
+
+  function resetSelection() {
+    setSelected(undefined)
+    setExpanded(false)
+    document.querySelector('.messages')?.scrollTo(0, 0)
+  }
+  function selectFolder(n: number) {
+    resetSelection()
+    setFolder(n)
+    setFilters(defaults)
+    setQuery('')
+    setModal(null)
+  }
+  function changeFilters(next: Filter) {
+    resetSelection()
+    setFilters(next)
+    setModal(null)
+  }
+  function choose(id: string, preview = false) {
+    if (!preview) {
+      setArrivals(ids => ids.filter(value => value !== id))
+      if (!seen.has(id)) setRead(previous => [...previous, id])
+    }
+    setSelected(id)
+    requestAnimationFrame(() => {
+      document.querySelector('.record[aria-current="true"]')?.scrollIntoView({ block: 'nearest' })
+    })
+  }
+  function bulk(ids: string[], action: 'archive' | 'read' | 'unread' | 'star' | 'unstar') {
+    const include = (old: string[]) => [...new Set([...old,...ids])]
+    const changed = new Set(ids)
+    const remove = (old: string[]) => old.filter(id => !changed.has(id))
+    const count = ids.length + (ids.length === 1 ? ' email' : ' emails')
+    if (action === 'archive') {
+      box.setArchive(folder === 6 ? remove : include)
+      setArrivals(remove)
+      notify(count + (folder === 6 ? ' restored' : ' archived'))
+      if (current && ids.includes(current.id)) {
+        const rest = ordered.filter(entry => !changed.has(entry.email.id))
+        setSelected(single ? undefined : rest[Math.min(index,rest.length-1)]?.email.id)
+        setExpanded(false)
+      }
+    } else if (action === 'read' || action === 'unread') {
+      setRead(action === 'read' ? include : remove)
+      if (action === 'read') setArrivals(remove)
+      if (filters.read !== 'any') resetSelection()
+      notify(count + ' marked as ' + action)
+    } else {
+      setStars(action === 'star' ? include : remove)
+      notify(count + (action === 'star' ? ' starred' : ' unstarred'))
+    }
+  }
+  function star(id: string) {
+    setStars(toggle(stars, id))
+    if (folder === 2 && current?.id === id) resetSelection()
+  }
+  function changeTag(tag: string, focus: boolean) {
+    if (focus) {
+      selectFolder(0)
+      setFilters({...defaults,tags:[tag],watch:tag})
+    }
+    setAddressTag(tag)
+    localStorage.setItem('tm_tag_' + namespace, tag)
+    setModal(null)
+    notify('Inbox address updated')
+  }
+  function back() {
+    setExpanded(false)
+    if (single) setSelected(undefined)
+  }
+  function move(n: number) {
+    if (ordered[n]) choose(ordered[n].email.id)
+  }
+  function jumpToNew() {
+    if (!newIds.length) return
+    selectFolder(0)
+    choose(newIds[0])
+    setArrivals([])
+  }
+  const keydown = useEffectEvent((e: KeyboardEvent) => {
+    if (document.querySelector('dialog[open], :popover-open')) return
+    const search = document.querySelector<HTMLInputElement>('#mail-search')
+    const key = e.key.toLowerCase()
+    if (e.key === 'Escape') {
+      if (search && document.activeElement === search) { setQuery(''); search.blur() }
+      else if (expanded || (single && visible)) back()
+      else if (document.querySelector('.selection')) document.getElementById('cancel-selection')?.click()
+      else if (activeFilter || filters.read === 'unread' || q) selectFolder(folder)
+      return
+    }
+    if ((e.metaKey || e.ctrlKey) && key === 'k') {
+      e.preventDefault()
+      setModal('quick')
+      return
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey || e.target === search || document.querySelector('.selection')) return
+    if (key === '/') {
+      e.preventDefault()
+      // Focus before the next keydown so fast typists keep the first character.
+      if (expanded || (single && visible)) flushSync(back)
+      search?.focus()
+    } else if (key === '?') setModal('keys')
+    else if (key === 'n') jumpToNew()
+    else if (current) {
+      if (key === 'j' || key === 'k') {
+        const next = !visible ? 0 : index + (key === 'j' ? 1 : -1)
+        if (ordered[next]) {
+          if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+          choose(ordered[next].email.id, true)
+        }
+      }
+      if (key === 'enter' && document.activeElement === document.body) choose(current.id)
+      if (visible && key === 'e' && !e.repeat) bulk([current.id], 'archive')
+      if (key === 'arrowup' || key === 'arrowdown') {
+        e.preventDefault()
+        move(!visible ? 0 : index + (key === 'arrowup' ? -1 : 1))
+      }
+      if (visible && key === 's') star(current.id)
+      if (visible && key === 'c') {
+        const value = item.code || item.quickLink
+        if (value) copy(value, item.code ? 'Code' : 'Link', notify)
+      }
+    }
+  })
+
+  useEffect(() => {
+    const listener = (event: KeyboardEvent) => keydown(event)
+    const timer = setInterval(() => setNow(Date.now()), 30000)
+    document.addEventListener('keydown', listener)
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener('keydown', listener)
+    }
+  }, [])
+
+  const width = Number(localStorage.tm_width)
+  const nowReading = visible && (expanded || single)
+  const latest = newIds.length ? items.find(m => m.email.id === newIds[0]) : undefined
+  const latestValue = latest?.code || latest?.quickLink
+  const notice = latest && <div role="status" className="arrivals row">
+    <button className="row" onClick={jumpToNew} title="Open newest email">
+      <span className="truncate">{newIds.length === 1 ? 'New from ' + sender(latest.email.from).name : newIds.length + ' new emails'}</span>
+      <ChevronRight />
+    </button>
+    {latestValue && <CopyButton key={latest.email.id} label={latest.code ? 'Code' : 'Link'} value={latestValue}
+      className="row pill" text={latest.code || 'Copy link'} title={latest.code ? 'Copy newest code' : 'Copy newest link'} notify={notify} />}
+    <button className="icon end" title="Dismiss new mail" onClick={() => setArrivals([])}><X /></button>
+  </div>
+  const utilities = <div className="utilities row end">
+        <button className="icon" title={sound ? 'Mute notifications' : 'Enable sound'} onClick={toggleSound}>{sound ? <Volume2 /> : <VolumeX />}</button>
+        <button className="icon" title={dark ? 'Light mode' : 'Dark mode'} onClick={toggleTheme}>{dark ? <Sun /> : <Moon />}</button>
+        {!narrow && !emptyInbox && <button className="icon" title={listOnly ? 'Use split view' : 'Use list view'} aria-pressed={!listOnly} onClick={() => {
+          localStorage.tm_layout = listOnly ? 'split' : 'list'
+          setListOnly(!listOnly)
+          setSelected(undefined)
+          setExpanded(false)
+        }}><PanelRight /></button>}
+        <button className="icon" title="Settings" onClick={() => { setModal(null); connect() }}><Gear /></button>
+      </div>
+  const sidebar = <Sidebar demo={demo} namespace={namespace} collapsed={collapsed}
+    collapse={() => { localStorage.tm_collapsed = String(!collapsed); setCollapsed(!collapsed) }}
+    connect={() => { setModal(null); connect() }} quick={() => setModal('quick')} shortcuts={() => setModal('keys')}
+    edit={() => setModal('filters')} folder={folder} counts={counts} select={selectFolder}
+    tags={tags} selected={filters.tags} color={color} setTags={names => {
+      changeFilters({...filters,tags:names,watch:''})
+    }} />
+  return <div className={`workspace${single || !current ? ' single' : ''}${nowReading ? ' focus' : ''}${collapsed ? ' collapsed' : ''}`}
+    style={width ? {'--preferred': width + 'px'} as CSSProperties : undefined}>
+    {!narrow && sidebar}
+    <header className="row">
+      {narrow && <button className="icon" title="Open mailbox" onClick={() => setModal('more')}><Menu /></button>}
+      {emptyInbox ? <div className="row emptyHeading"><h2>Inbox</h2>
+        {!demo && <button className="icon" title="Refresh inbox" disabled={box.loading} onClick={box.sync}>
+          <RefreshCw className={box.loading ? 'spin' : ''} /></button>}
+      </div> : <Address domain={domain} namespace={namespace} tag={addressTag} notify={notify} edit={() => setModal('address')} />}
+      {!narrow && utilities}
+    </header>
+    {narrow && <div className="dock">
+      {[Inbox,KeyRound,Link2,Star].map((Icon, i) => {
+        const n = [0,3,4,2][i]
+        return <button key={n} aria-pressed={folder === n} onClick={() => selectFolder(n)}><Icon />{folders[n].name}</button>
+      })}
+      <button onClick={() => setModal('quick')}><Zap />Quick copy</button>
+    </div>}
+    {modal === 'more' && <Modal title="Mailbox" close={() => setModal(null)}>{sidebar}{utilities}</Modal>}
+    {emptyInbox ? <EmptyInbox namespace={namespace} domain={domain} tag={addressTag} demo={demo}
+      hasArchive={!!counts[6]} openArchive={() => selectFolder(6)} seconds={seconds}
+      loading={box.loading} synced={box.synced} error={box.error} sync={box.sync}
+      notify={notify} connect={connect} edit={() => setModal('address')} simulate={() => box.simulate(addressTag)} /> :
+    <MessageList key={JSON.stringify([folder,filters])} folder={folder} readFilter={filters.read} unseen={unseen}
+      readChange={read => changeFilters({...filters,read})}
+      oldest={filters.oldest} reverse={() => changeFilters({...filters,oldest:!filters.oldest})}
+      bulk={bulk} title={title} items={ordered} demo={demo} current={visible ? current.id : undefined} now={now}
+      seen={seen} starred={starred} color={color} open={choose} toggleStar={star} notify={notify}
+      tag={filters.tags.map(name => name || 'Untagged').join(', ')}
+      setTag={tag => changeFilters({ ...filters, tags:tag ? [tag] : [], watch:'' })} activeFilter={activeFilter}
+      filters={() => setModal('filters')} clearFilters={() => selectFolder(0)}
+      query={query} search={text => { resetSelection(); setQuery(text) }}
+      download={() => download(ordered.map(m => m.email), namespace)} clear={() => setModal('clear')}
+      markRead={() => {
+        setRead([...new Set([...read, ...ordered.map(m => m.email.id)])])
+        resetSelection()
+        notify('Messages marked as read')
+      }}
+      loading={box.loading} error={box.error} synced={box.synced} refresh={account.apiKey || demo ? box.sync : connect}
+      connect={connect} empty={!emails.length} simulate={() => box.simulate(addressTag)}
+      arrivals={!nowReading && notice} />}
+    {visible && <Reader key={current.id} arrivals={nowReading && notice} item={item} demo={demo} color={color(current.tag)} now={now}
+      index={index} total={ordered.length} move={move} notify={notify} connect={connect}
+      starred={starred.has(current.id)} read={seen.has(current.id)}
+      toggleStar={() => star(current.id)}
+      toggleRead={() => {
+        setRead(toggle(read, current.id))
+        setArrivals(ids => ids.filter(id => id !== current.id))
+        if (filters.read !== 'any') resetSelection()
+      }}
+      back={back} single={single} archived={folder === 6} archive={() => bulk([current.id],'archive')}
+      expanded={expanded} expand={() => {
+        if (!expanded) choose(current.id)
+        setExpanded(!expanded)
+      }} />}
+    {modal === 'filters' && <Filters value={filters} tags={tags} color={color} change={changeFilters} close={() => setModal(null)} />}
+    {modal === 'quick' && <QuickAccess items={items} demo={demo} now={now} notify={notify}
+      open={id => { selectFolder(archived.has(id) ? 6 : 0); choose(id) }} close={() => setModal(null)} />}
+    {modal === 'keys' && <Modal title="Keyboard shortcuts" close={() => setModal(null)}>
+      {keys.map(([key, action]) => <div className="row keyRow" key={key}>{action}<kbd className="end">{key}</kbd></div>)}
+    </Modal>}
+    {modal === 'address' && <EditTag domain={domain} namespace={namespace} tag={addressTag} tags={addressTags} change={changeTag} close={() => setModal(null)} />}
+    {modal === 'clear' && <Modal title="Clear local inbox?" close={() => setModal(null)}>
+      <p>{demo ? 'Refresh to restore the sample messages.' : 'This removes all cached messages, archive status, stars and read history for this namespace. Mail on Testmail will return on the next sync.'}</p>
+      <footer className="row">
+        <button className="secondary" onClick={() => setModal(null)}>Cancel</button>
+        <button className="primary danger end" onClick={() => { box.clear(); selectFolder(0) }}>Clear inbox</button>
+      </footer>
+    </Modal>}
+  </div>
+}
