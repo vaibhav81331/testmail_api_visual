@@ -24,26 +24,20 @@ export default {
         upstream.searchParams.set('namespace', namespace)
         const response = await fetch(upstream, {
           headers: {Authorization: 'Bearer ' + key},
-          redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(20000)
+          redirect: 'manual', signal: AbortSignal.timeout(20000)
         })
-        if (response.ok) {
-          const data = await response.json()
-          if (data.result === 'success' && Array.isArray(data.emails)) {
-            return json({result: 'success', emails: data.emails})
-          }
+        if (response.status >= 300 && response.status < 400) {
+          return json({message: 'Unexpected redirect from Testmail. Check the API endpoint.'}, 502)
         }
-      } catch {
+        if (response.status === 429) return json({message: 'Testmail rate limit reached. Pause auto-refresh and try later.'}, 429)
+        if (!response.ok) return json({message: 'Testmail returned HTTP ' + response.status + '. Check the API key and quota.'}, 502)
+        const data = await response.json()
+        if (data.result === 'success' && Array.isArray(data.emails)) {
+          return json({result: 'success', emails: data.emails})
+        }
+      } catch (error) {
+        if (error instanceof SyntaxError) return json({message: 'Testmail returned invalid JSON.'}, 502)
+        if (error.name === 'TimeoutError') return json({message: 'Testmail timed out. Retry in a moment.'}, 504)
         return json({message: 'Testmail is unreachable. Try refreshing.'}, 502)
       }
       return json({message: 'Testmail could not load mail. Check your API key, namespace and quota.'}, 502)
-    }
-    if (url.pathname.startsWith('/api/')) return json({}, 404)
-    const assets = new Request(request)
-    assets.headers.delete('Authorization')
-    assets.headers.delete('Cookie')
-    const file = await env.ASSETS.fetch(assets)
-    const result = new Response(file.body, file)
-    for (const [name, value] of Object.entries(headers)) result.headers.set(name, value)
-    return result
-  }
-}
